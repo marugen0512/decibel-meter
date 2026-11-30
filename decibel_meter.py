@@ -115,7 +115,11 @@ class State:
 
         # calibration
         self.calib  = None             # {"a": float, "b": float} or None
-        self.screen = "device_select"  # device_select | startup | calib_step1
+        self.calibrations = {}         # calibration name -> calibration data
+        self.calib_name = ""
+        self.calib_cursor = 0
+        self.screen = "device_select"  # device_select | calib_select | calib_name | startup
+                                       # calib_step1
                                        # calib_step2 | calib_confirm | noise_setup
                                        # noise_measure | main
         self.calib_pts  = []           # list of (raw_avg, spl_ref) tuples
@@ -408,22 +412,44 @@ def lowcut_str(hz):
     return f"{hz} Hz" if hz else "オフ"
 
 
-def save_calib(calib):
-    with open(CALIB_FILE, "w") as f:
-        json.dump(calib, f, indent=2)
+def save_calibrations(calibrations):
+    with open(CALIB_FILE, "w", encoding="utf-8") as f:
+        json.dump(calibrations, f, indent=2, ensure_ascii=False)
 
 
-def load_calib():
-    if not CALIB_FILE.exists():
-        return None
+def _is_valid_calibration(calibration):
+    if not isinstance(calibration, dict):
+        return False
+    a, b = calibration.get("a"), calibration.get("b")
+    if (not isinstance(a, (int, float)) or isinstance(a, bool)
+            or not isinstance(b, (int, float)) or isinstance(b, bool)):
+        return False
     try:
-        with open(CALIB_FILE) as f:
+        return math.isfinite(float(a)) and math.isfinite(float(b))
+    except OverflowError:
+        return False
+
+
+def load_calibrations():
+    if not CALIB_FILE.exists():
+        return {}
+    try:
+        with open(CALIB_FILE, encoding="utf-8") as f:
             data = json.load(f)
-        if "a" in data and "b" in data:
-            return data
-    except Exception:
-        pass
-    return None
+    except (OSError, UnicodeError, json.JSONDecodeError):
+        return {}
+
+    if not isinstance(data, dict):
+        return {}
+    if _is_valid_calibration(data):
+        # Migrate the former single-profile format in memory.
+        name = data.get("device") or "Default"
+        return {str(name): data}
+    return {
+        name: calibration
+        for name, calibration in data.items()
+        if isinstance(name, str) and name and _is_valid_calibration(calibration)
+    }
 
 
 # ─────────────────────────────────────────────────────────────
@@ -576,6 +602,8 @@ def draw_graph(surf, history, area: pygame.Rect, font_s):
 DEV_LIST_TOP = 118     # device_select の一覧の上端 y
 DEV_ROW_H    = 38
 DEV_FOOTER_H = 170     # 一覧の下に確保する高さ（チャンネル欄・操作説明・ステータス）
+CALIB_LIST_TOP = 118
+CALIB_ROW_H    = 38
 
 
 def _dev_visible_range(state: State, H: int):
@@ -590,6 +618,15 @@ def _dev_visible_range(state: State, H: int):
 
 def _dev_row_rect(i_visible: int, W: int) -> pygame.Rect:
     return pygame.Rect(36, DEV_LIST_TOP + i_visible * DEV_ROW_H, W - 72, DEV_ROW_H - 4)
+
+
+def _calib_visible_range(state: State, H: int):
+    names = list(state.calibrations)
+    rows = max(1, (H - CALIB_LIST_TOP - 150) // CALIB_ROW_H)
+    if len(names) <= rows:
+        return names, 0, len(names)
+    first = min(max(0, state.calib_cursor - rows // 2), len(names) - rows)
+    return names, first, rows
 
 
 def draw_operator(surf, state: State, fonts):
@@ -655,10 +692,55 @@ def draw_operator(surf, state: State, fonts):
         y += 26
         line("[Enter] 決定   [F5] 再スキャン", 40, y, C_OK)
 
+    elif scr == "calib_select":
+        draw_text(surf, "キャリブレーション選択", f_title, C_ACCENT, 40, y)
+        names, first, count = _calib_visible_range(state, H)
+        if not names:
+            draw_text(surf, "保存済みデータがありません", f_body, C_DIM, 40, CALIB_LIST_TOP)
+        for vi in range(count):
+            i = first + vi
+            name = names[i]
+            calibration = state.calibrations[name]
+            row_y = CALIB_LIST_TOP + vi * CALIB_ROW_H
+            row = pygame.Rect(36, row_y, W - 72, CALIB_ROW_H - 4)
+            selected = i == state.calib_cursor
+            fg = C_ACCENT if selected else C_TEXT
+            if selected:
+                pygame.draw.rect(surf, (28, 28, 28), row, border_radius=6)
+                pygame.draw.rect(surf, C_ACCENT, row, 1, border_radius=6)
+            draw_text(surf, f"{'▶ ' if selected else '  '}{name}", f_body, fg,
+                      row.left + 12, row.centery, anchor="midleft")
+            draw_text(surf, f"a={calibration['a']:.4f}  b={calibration['b']:.4f}",
+                      f_mono, C_DIM, row.right - 12, row.centery, anchor="midright")
+        if count < len(names):
+            draw_text(surf, f"{first + 1}-{first + count} / {len(names)}", f_small, C_DIM,
+                      W - 40, CALIB_LIST_TOP - 6, anchor="bottomright")
+
+        y = min(H - 98, CALIB_LIST_TOP + count * CALIB_ROW_H + 20)
+        line("[↑↓] 選択   [Enter] 使用   [U] 選択データを更新   [N] 新規作成",
+             40, y, C_OK)
+        line("[D] 入力デバイスを変更", 40, y + 28, C_DIM)
+
+    elif scr == "calib_name":
+        draw_text(surf, "新しいキャリブレーション", f_title, C_ACCENT, 40, y)
+        y += 50
+        line("保存名を入力してください（この名前が calibration.json のキーになります）",
+             40, y, C_TEXT)
+        y += 42
+        box_rect = pygame.Rect(40, y, min(W - 80, 600), 48)
+        pygame.draw.rect(surf, (28, 28, 28), box_rect, border_radius=6)
+        pygame.draw.rect(surf, C_ACCENT, box_rect, 1, border_radius=6)
+        draw_text(surf, state.input_str + "_", f_mono, C_TEXT,
+                  box_rect.left + 12, box_rect.centery, anchor="midleft")
+        y += 68
+        line("[Enter] 名前を確定して校正測定を開始   [Backspace] 1文字削除",
+             40, y, C_OK)
+
     # ── Calibration screens ──────────────────────────────────
     elif scr == "startup":
         calib = state.calib
-        draw_text(surf, "前回のキャリブレーションを読み込みました", f_body, C_OK, W // 2, y, anchor="midtop")
+        draw_text(surf, f"「{state.calib_name}」を読み込みました", f_body, C_OK,
+                  W // 2, y, anchor="midtop")
         y += 32
         draw_text(surf, f"  a = {calib['a']:.4f}   b = {calib['b']:.4f}", f_mono, C_DIM, W // 2, y, anchor="midtop")
         y += 28
@@ -1158,6 +1240,46 @@ def handle_key(event, state: State, audio: AudioEngine):
             _open_selected_device(state, audio)
         return True
 
+    # ── Calibration profile selection ────────────────────────
+    if scr == "calib_select":
+        names = list(state.calibrations)
+        if key == pygame.K_UP and names:
+            state.calib_cursor = (state.calib_cursor - 1) % len(names)
+        elif key == pygame.K_DOWN and names:
+            state.calib_cursor = (state.calib_cursor + 1) % len(names)
+        elif key in (pygame.K_RETURN, pygame.K_KP_ENTER) and names:
+            _use_calibration(state, names[state.calib_cursor])
+        elif key == pygame.K_u and names:
+            name = names[state.calib_cursor]
+            lowcut = state.calibrations[name].get("lowcut")
+            if lowcut in LOWCUT_OPTIONS:
+                state.lowcut_hz = lowcut
+            _begin_calibration(state, name)
+        elif key == pygame.K_n:
+            state.input_str = ""
+            state.screen = "calib_name"
+        elif key == pygame.K_d:
+            audio.stop()
+            _rescan_devices(state)
+            state.screen = "device_select"
+        return True
+
+    # ── New calibration name input ───────────────────────────
+    if scr == "calib_name":
+        if key == pygame.K_BACKSPACE:
+            state.input_str = state.input_str[:-1]
+        elif key in (pygame.K_RETURN, pygame.K_KP_ENTER):
+            name = state.input_str.strip()
+            if not name:
+                state.status_msg = "キャリブレーション名を入力してください"
+            elif name in state.calibrations:
+                state.status_msg = "同じ名前が既にあります。既存データの更新は [U] を選択してください"
+            else:
+                _begin_calibration(state, name)
+        elif event.unicode and event.unicode.isprintable() and len(state.input_str) < 48:
+            state.input_str += event.unicode
+        return True
+
     # ── Calibration text input ───────────────────────────────
     if scr in ("calib_step1", "calib_step2", "startup"):
         if scr in ("calib_step1", "calib_step2"):
@@ -1241,9 +1363,15 @@ def handle_key(event, state: State, audio: AudioEngine):
             # lowcut は現在の設定、calib_lowcut は校正時の設定（参考表示用）
             state.calib = dict(state.confirm_calib, device=state.device_label,
                                lowcut=state.lowcut_hz, calib_lowcut=state.lowcut_hz)
-            save_calib(state.calib)
-            state.screen = "noise_setup"
-            audio.start()
+            state.calibrations[state.calib_name] = state.calib
+            try:
+                save_calibrations(state.calibrations)
+            except OSError as e:
+                state.status_msg = f"キャリブレーションを保存できません: {e}"
+            else:
+                state.status_msg = ""
+                state.screen = "noise_setup"
+                audio.start()
         elif key == pygame.K_r:
             _reset_calib(state)
         return True
@@ -1262,7 +1390,11 @@ def handle_key(event, state: State, audio: AudioEngine):
             state.lowcut_hz = LOWCUT_OPTIONS[max(0, min(len(LOWCUT_OPTIONS) - 1, i))]
             if state.calib:
                 state.calib["lowcut"] = state.lowcut_hz
-                save_calib(state.calib)
+                state.calibrations[state.calib_name] = state.calib
+                try:
+                    save_calibrations(state.calibrations)
+                except OSError as e:
+                    state.status_msg = f"キャリブレーションを保存できません: {e}"
         elif right:
             k = ROWS[state.nf_cursor]
             lo, hi, step = LIMITS[k]
@@ -1338,6 +1470,28 @@ def _reset_calib(state: State):
     state.nf_frozen   = False
 
 
+def _begin_calibration(state: State, name: str):
+    state.calib_name = name
+    state.calib = None
+    state.calib_pts = []
+    state.confirm_calib = None
+    state.input_str = ""
+    state.status_msg = ""
+    state.nf_floor = None
+    state.nf_frozen = False
+    state.screen = "calib_step1"
+
+
+def _use_calibration(state: State, name: str):
+    state.calib_name = name
+    state.calib = dict(state.calibrations[name])
+    lowcut = state.calib.get("lowcut")
+    if lowcut in LOWCUT_OPTIONS:
+        state.lowcut_hz = lowcut
+    state.status_msg = ""
+    state.screen = "startup"
+
+
 def _set_dev_cursor(state: State, pos: int):
     n = len(state.devices)
     if not n:
@@ -1384,7 +1538,12 @@ def _open_selected_device(state: State, audio: AudioEngine):
         # 開けなければ落とさず選択画面に留まり、別デバイスを選べるようにする
         state.status_msg = f"入力デバイスを開けません: {e}"
         return
-    state.screen = "startup" if state.calib else "calib_step1"
+    if state.calibrations:
+        state.calib_cursor = min(state.calib_cursor, len(state.calibrations) - 1)
+        state.screen = "calib_select"
+    else:
+        state.input_str = ""
+        state.screen = "calib_name"
 
 
 def _start_nf_measure(state: State):
@@ -1443,9 +1602,7 @@ def main():
 
     # 校正ファイルを先に読み、デバイス選択の決定後に startup / calib_step1 へ進む。
     # 音声はデバイス確定時に開始する（校正画面のライブ入力表示に使う）。
-    state.calib   = load_calib()
-    if state.calib and state.calib.get("lowcut") in LOWCUT_OPTIONS:
-        state.lowcut_hz = state.calib["lowcut"]
+    state.calibrations = load_calibrations()
     state.devices = list_input_devices()
     _set_dev_cursor(state, default_device_pos(state.devices))
     state.screen  = "device_select"

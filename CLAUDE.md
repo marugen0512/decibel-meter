@@ -32,16 +32,21 @@ main() ループ (30 fps)
 ## 画面遷移
 
 ```
-device_select → startup (calib読込あり)
-             └→ calib_step1 → calib_step2 → calib_confirm
-noise_setup → noise_measure → main
+device_select
+  ├─ calib_select (保存データあり)
+  │    ├→ startup (選択した校正を使用)
+  │    ├→ calib_step1 → calib_step2 → calib_confirm (更新)
+  │    └→ calib_name → calib_step1 → calib_step2 → calib_confirm (新規)
+  └─ calib_name → calib_step1 → calib_step2 → calib_confirm (保存データなし)
+       → noise_setup → noise_measure → main
 ```
 
-- `device_select`: 起動時に必ず表示。`list_input_devices()` の一覧から ↑↓/クリックで選び、ASIO なら ←→ でチャンネル選択。Enter で `AudioEngine` を開いて startup（校正あり）/ calib_step1 へ。開けなければ `status_msg` にエラーを出して留まる。F5 で再スキャン（`_rescan_devices`）
-
+- `device_select`: 起動時に必ず表示。`list_input_devices()` の一覧から ↑↓/クリックで選び、ASIO なら ←→ でチャンネル選択。Enter で `AudioEngine` を開いて calib_select（校正あり）/ calib_name（校正なし）へ。開けなければ `status_msg` にエラーを出して留まる。F5 で再スキャン（`_rescan_devices`）
+- `calib_select`: ↑↓で保存済みプロファイルを選択し、Enter で使用、U で更新測定、N で名前を付けて新規測定。プロファイルは名前をキーに管理
+- `calib_name`: 新規プロファイル名を入力して Enter で `calib_step1` へ
 - `startup`: 保存済み calibration を表示。Enter → `noise_setup`、S → `main`、R → `calib_step1`、D → `device_select`（calib_step1/2 でも D 可）。校正時のデバイス（`calibration.json` の `device`）が現在と違えば警告
 - `calib_step1/2`: 騒音計の参照値を入力。raw_buf の平均値を使って回帰
-- `calib_confirm`: プレビュー確認後 `calibration.json` へ保存
+- `calib_confirm`: プレビュー確認後、現在の名前のプロファイルを `calibration.json` へ保存
 - `noise_setup`: ローカット（先頭行）と暗騒音測定パラメータ（duration / percentile / margin）の設定
 - `noise_measure`: 自動タイマー計測、完了で `main` へ遷移
 - `main`: 計測画面（大型 dB 表示 + 折れ線グラフ）。`SPACE` で計測開始/停止。**再開時**は履歴に切れ目マーカー `(t, None)` を挿入して折れ線を停止前とつなげず、最大/最小（`spl_max/min` とその `_t`）・`spl_sum/count` をリセットする
@@ -66,7 +71,7 @@ noise_setup → noise_measure → main
 
 - 2点: `dB_SPL = a * dB_raw + b`（`calib_from_two_points`）
 - 1点: `a=1.0`, `b = spl_ref - raw_avg`（`calib_from_one_point`）
-- 保存先: `calibration.json`（スクリプトと同階層）
+- 保存先: `calibration.json`（スクリプトと同階層）。トップレベルのキーがプロファイル名で、値に係数・デバイス・ローカットを保存。従来のフラットな単一データ形式も読み込み可能
 
 ## ローカットフィルタ
 
@@ -116,7 +121,7 @@ noise_setup → noise_measure → main
 decibel_meter.py         # アプリ本体（全ロジック）
 decibel_meter.bat        # GUI 起動用（.venv があればそれを、なければ PATH の pythonw を使う。Shift_JIS/CRLF）
 requirements.txt         # 依存パッケージ
-calibration.json         # キャリブレーション保存（自動生成、校正時のデバイス名も保存）
+calibration.json         # 名前をキーにした複数キャリブレーション保存（自動生成）
 specification.md         # 企画仕様書
 icons/                   # 騒音レベルラベル用アイコン（白ピクトグラム PNG、同名差し替え可）
 tools/generate_icons.py  # アイコンの生成スクリプト（python tools/generate_icons.py で icons/ を再生成）
